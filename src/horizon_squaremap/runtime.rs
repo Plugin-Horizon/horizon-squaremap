@@ -489,6 +489,12 @@ pub fn due_chunks(world: usize) -> Vec<(i32, i32)> {
     .unwrap_or_default()
 }
 
+/// Due chunks of `world` a tick had no time left for: they are handed out first at the next tick.
+pub fn requeue(world: usize, chunks: &[(i32, i32)]) {
+    let mut h = HANDOFF.lock().unwrap();
+    h.extend(chunks.iter().rev().map(|&(x, z)| (world, x, z)));
+}
+
 /// The second a chunk first changed since it was last drawn (0 when unknown).
 pub fn changed_second(world: usize, cx: i32, cz: i32) -> i64 {
     CHANGED.lock().unwrap().as_ref().and_then(|m| m.get(&(world, cx, cz)).copied()).unwrap_or(0)

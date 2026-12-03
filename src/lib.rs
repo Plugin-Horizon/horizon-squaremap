@@ -444,6 +444,9 @@ struct ChunkCache {
     chunks: std::collections::HashMap<(i32, i32), Option<Arc<sm::region::DiskChunk>>>,
 }
 
+/// Server-thread time squaremap may spend drawing loaded chunks in one level tick.
+const TICK_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
+
 /// A loaded chunk as the scanner reads it: its sections and `WORLD_SURFACE` heights, decoded once per tick.
 fn decode_loaded(
     host: &dyn ServerHost,
@@ -472,7 +475,7 @@ fn decode_loaded(
         let heights = chunk.heightmap(host, Heightmap::WorldSurface);
         sm::region::DiskChunk::from_live(sections, heights.as_deref(), ids, shape).ok().map(Arc::new)
     });
-    if cache.chunks.len() >= 64 {
+    if cache.chunks.len() >= 1024 {
         cache.chunks.clear();
     }
     cache.chunks.insert((cx, cz), decoded.clone());
@@ -609,8 +612,16 @@ impl Hooks for Mod {
         if !sm::world_enabled(w) {
             return;
         }
+        // Each drawn chunk decodes itself and its 8 neighbours on the server thread: a budget per tick keeps a burst
+        // of new chunks (a player flying at view distance 32) from stalling the tick for seconds; the rest waits.
+        let started = std::time::Instant::now();
         let mut cache = ChunkCache::default();
-        for (cx, cz) in sm::due_chunks(w) {
+        let due = sm::due_chunks(w);
+        for (i, &(cx, cz)) in due.iter().enumerate() {
+            if started.elapsed() >= TICK_BUDGET {
+                sm::requeue(w, &due[i..]);
+                break;
+            }
             draw_due_chunk(host, level, w, cx, cz, &mut cache);
         }
     }
