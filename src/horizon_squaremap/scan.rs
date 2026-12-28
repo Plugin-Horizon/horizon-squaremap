@@ -23,6 +23,11 @@ pub trait ChunkView: Send {
     fn quart_at_block(&self, x: i32, y: i32, z: i32) -> [i32; 3];
     /// The biome id of a noise (quart) cell; None outside the snapshot.
     fn noise_biome(&self, qx: i32, qy: i32, qz: i32) -> Option<u16>;
+    /// The biome of a block of a chunk that stores one per block (26.4, the zoom already baked in): used as is, with no
+    /// zoom. None where the chunk stores quart cells.
+    fn block_biome(&self, _x: i32, _y: i32, _z: i32) -> Option<u16> {
+        None
+    }
     /// The swamp's noise grass colour at a column (`GrassColorModifier.SWAMP`).
     fn swamp_grass(&self, biome: u16, x: i32, z: i32) -> u32;
 }
@@ -312,6 +317,9 @@ impl Scanner<'_> {
     /// `BiomeManager.getBiome`. A cell neither the view nor the fallback has reads the
     /// nearest cell of the chunk itself (squaremap asks the biome source there).
     fn biome_at(&self, x: i32, y: i32, z: i32) -> u16 {
+        if let Some(b) = self.view.block_biome(x, y, z) {
+            return b;
+        }
         let [qx, qy, qz] = self.view.quart_at_block(x, y, z);
         if let Some(b) = self.noise(qx, qy, qz) {
             return b;
