@@ -420,7 +420,8 @@ impl DiskChunk {
     /// None for a chunk that isn't fully generated (squaremap's `ChunkSnapshotEligibility`)
     /// or saved under another position.
     pub fn decode(tag: &Tag, ids: &Ids, shape: Shape, cx: i32, cz: i32) -> Result<Option<DiskChunk>, String> {
-        let status = tag.get("Status").and_then(Tag::as_str).unwrap_or("");
+        // 26.4 saves `status` and keeps a section's own `biomes` beside its `noise_biomes`; 26.3 saved `Status`.
+        let status = tag.get("status").or_else(|| tag.get("Status")).and_then(Tag::as_str).unwrap_or("");
         if status != "minecraft:full" && status != "full" {
             return Ok(None);
         }
@@ -442,7 +443,7 @@ impl DiskChunk {
                 continue;
             }
             let states = Paletted::new(palette, bs.get("data").and_then(Tag::as_longs), 4096, 4)?;
-            let biomes = match s.get("biomes") {
+            let biomes = match s.get("biomes").or_else(|| s.get("noise_biomes")) {
                 Some(b) => {
                     let palette: Vec<u16> =
                         b.get("palette").map_or(&[][..], Tag::as_list).iter().filter_map(|t| unwrap_mixed(t).as_str()).map(|n| ids.biome(n)).collect();
