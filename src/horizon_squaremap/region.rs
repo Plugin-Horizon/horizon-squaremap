@@ -420,8 +420,15 @@ impl DiskChunk {
     /// None for a chunk that isn't fully generated (squaremap's `ChunkSnapshotEligibility`)
     /// or saved under another position.
     pub fn decode(tag: &Tag, ids: &Ids, shape: Shape, cx: i32, cz: i32) -> Result<Option<DiskChunk>, String> {
-        // 26.4 saves `status` and keeps a section's own `biomes` beside its `noise_biomes`; 26.3 saved `Status`.
-        let status = tag.get("status").or_else(|| tag.get("Status")).and_then(Tag::as_str).unwrap_or("");
+        // 26.4 saves `status` (26.3: `Status`). A chunk upgraded from 26.3 stands at `noise_biomes` until it is loaded,
+        // with the status it had as its `retrogen` target: its blocks are complete.
+        let status = tag
+            .get("retrogen")
+            .and_then(|r| r.get("target_status"))
+            .or_else(|| tag.get("status"))
+            .or_else(|| tag.get("Status"))
+            .and_then(Tag::as_str)
+            .unwrap_or("");
         if status != "minecraft:full" && status != "full" {
             return Ok(None);
         }
@@ -939,6 +946,17 @@ mod tests {
             m.insert("Status".into(), Tag::String("minecraft:features".into()));
         }
         assert!(DiskChunk::decode(&tag, &ids(), OVERWORLD, 0, 0).unwrap().is_none());
+        // As 26.4 leaves a finished 26.3 chunk nobody has loaded yet.
+        if let Tag::Compound(m) = &mut tag {
+            m.remove("Status");
+            m.insert("status".into(), Tag::String("minecraft:noise_biomes".into()));
+        }
+        assert!(DiskChunk::decode(&tag, &ids(), OVERWORLD, 0, 0).unwrap().is_none());
+        if let Tag::Compound(m) = &mut tag {
+            let target = crate::horizon_squaremap::nbt::write::compound(vec![("target_status", Tag::String("minecraft:full".into()))]);
+            m.insert("retrogen".into(), target);
+        }
+        assert!(DiskChunk::decode(&tag, &ids(), OVERWORLD, 0, 0).unwrap().is_some());
     }
 
     #[test]
