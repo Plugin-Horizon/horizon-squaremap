@@ -38,6 +38,8 @@ pub struct RawState {
     pub map_rgb: Option<u32>,
     /// Its fluid state (a waterlogged block holds water).
     pub fluid: Fluid,
+    /// This is its block's default state (what a saved palette entry without `Properties` means).
+    pub default: bool,
 }
 
 /// One biome as the game describes it; colours are 0xRRGGBB as the game tints with them

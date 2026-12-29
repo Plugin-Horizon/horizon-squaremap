@@ -259,7 +259,7 @@ fn lz4_block(src: &[u8], original: usize, out: &mut Vec<u8>) -> Result<(), Strin
 /// the tables the game handed over.
 pub struct Ids {
     states: HashMap<String, u32>,
-    /// The first state of each block, for a saved state whose properties don't match.
+    /// The default state of each block (else its first), for a saved state whose properties are missing or don't match.
     blocks: HashMap<String, u32>,
     air: Vec<bool>,
     biomes: HashMap<String, u16>,
@@ -282,7 +282,13 @@ impl Ids {
         for (id, s) in states.iter().enumerate() {
             let mut props = s.properties.clone();
             by_key.entry(state_key(&s.name, &mut props)).or_insert(id as u32);
-            blocks.entry(s.name.clone()).or_insert(id as u32);
+            // A saved entry without `Properties` is the block's default state, not its first state (a slab's first
+            // state is waterlogged: drawn as water).
+            if s.default {
+                blocks.insert(s.name.clone(), id as u32);
+            } else {
+                blocks.entry(s.name.clone()).or_insert(id as u32);
+            }
             air.push(matches!(s.name.as_str(), "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"));
         }
         let biomes = biomes.iter().enumerate().map(|(i, n)| (n.clone(), i as u16)).collect();
@@ -377,6 +383,12 @@ impl<T: Copy> Paletted<T> {
     }
 }
 
+/// Whether a section's biome container holds one entry per block (26.4) or 64 quart cells: the data length tells
+/// (4096 entries need at least 64 longs, 64 entries at most 32); a one-entry palette has no data and is uniform.
+fn biomes_per_block(palette_len: usize, data_len: usize) -> bool {
+    palette_len > 1 && data_len > 32
+}
+
 fn ceil_log2(n: usize) -> u32 {
     usize::BITS - (n.max(1) - 1).leading_zeros()
 }
@@ -385,6 +397,8 @@ fn ceil_log2(n: usize) -> u32 {
 struct Section {
     states: Paletted<u32>,
     biomes: Paletted<u16>,
+    /// 26.4's `biomes`: one entry per block (4096, the zoom already baked in); else 64 quart cells.
+    per_block: bool,
 }
 
 /// A section of a loaded chunk as the engine reports it (the SDK's `SectionData`, without light).
@@ -420,7 +434,15 @@ impl DiskChunk {
     /// None for a chunk that isn't fully generated (squaremap's `ChunkSnapshotEligibility`)
     /// or saved under another position.
     pub fn decode(tag: &Tag, ids: &Ids, shape: Shape, cx: i32, cz: i32) -> Result<Option<DiskChunk>, String> {
-        let status = tag.get("Status").and_then(Tag::as_str).unwrap_or("");
+        // 26.4 saves `status` (26.3: `Status`). A chunk upgraded from 26.3 stands at `noise_biomes` until it is loaded,
+        // with the status it had as its `retrogen` target: its blocks are complete.
+        let status = tag
+            .get("retrogen")
+            .and_then(|r| r.get("target_status"))
+            .or_else(|| tag.get("status"))
+            .or_else(|| tag.get("Status"))
+            .and_then(Tag::as_str)
+            .unwrap_or("");
         if status != "minecraft:full" && status != "full" {
             return Ok(None);
         }
@@ -442,19 +464,22 @@ impl DiskChunk {
                 continue;
             }
             let states = Paletted::new(palette, bs.get("data").and_then(Tag::as_longs), 4096, 4)?;
-            let biomes = match s.get("biomes") {
+            let biomes = match s.get("biomes").or_else(|| s.get("noise_biomes")) {
                 Some(b) => {
                     let palette: Vec<u16> =
                         b.get("palette").map_or(&[][..], Tag::as_list).iter().filter_map(|t| unwrap_mixed(t).as_str()).map(|n| ids.biome(n)).collect();
                     if palette.is_empty() {
-                        Paletted { palette: vec![ids.biome("minecraft:plains")], bits: 0, data: Vec::new() }
+                        (Paletted { palette: vec![ids.biome("minecraft:plains")], bits: 0, data: Vec::new() }, false)
                     } else {
-                        Paletted::new(palette, b.get("data").and_then(Tag::as_longs), 64, 0)?
+                        let data = b.get("data").and_then(Tag::as_longs);
+                        let per_block = biomes_per_block(palette.len(), data.map_or(0, <[i64]>::len));
+                        (Paletted::new(palette, data, if per_block { 4096 } else { 64 }, 0)?, per_block)
                     }
                 }
-                None => Paletted { palette: vec![ids.biome("minecraft:plains")], bits: 0, data: Vec::new() },
+                None => (Paletted { palette: vec![ids.biome("minecraft:plains")], bits: 0, data: Vec::new() }, false),
             };
-            sections[slot] = Some(Section { states, biomes });
+            let (biomes, per_block) = biomes;
+            sections[slot] = Some(Section { states, biomes, per_block });
         }
         let mut chunk = DiskChunk { min_section, sections, surface: Vec::new() };
         let height = shape.top_y - shape.min_y;
@@ -495,7 +520,7 @@ impl DiskChunk {
             let biome_bits = ceil_log2(biome_palette.len()).max(1);
             let biome_data = (biome_palette.len() > 1).then(|| pack_indexes(s.biomes.iter().map(|&v| u64::from(v)), biome_bits));
             let biomes = Paletted::new(biome_palette, biome_data.as_deref(), 64, 0)?;
-            slots[slot] = Some(Section { states, biomes });
+            slots[slot] = Some(Section { states, biomes, per_block: false });
         }
         let mut chunk = DiskChunk { min_section, sections: slots, surface: Vec::new() };
         chunk.surface = match heights {
@@ -535,7 +560,20 @@ impl DiskChunk {
         let hi = lo + self.sections.len() as i32 * 4 - 1;
         let qy = qy.clamp(lo, hi.max(lo));
         let s = self.section(qy << 2)?;
+        if s.per_block {
+            // The cell's middle block, where 26.4's zoom reads a cell.
+            let (x, y, z) = (((qx & 3) << 2) | 2, ((qy & 3) << 2) | 2, ((qz & 3) << 2) | 2);
+            return Some(s.biomes.get(((y << 8) | (z << 4) | x) as usize));
+        }
         Some(s.biomes.get((((qy & 3) << 4) | ((qz & 3) << 2) | (qx & 3)) as usize))
+    }
+
+    /// The biome of a block where the chunk stores one per block (26.4, zoom baked in); None for quart cells.
+    pub fn block_biome(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+        let lo = self.min_section * 16;
+        let y = y.clamp(lo, (lo + self.sections.len() as i32 * 16 - 1).max(lo));
+        let s = self.section(y)?;
+        s.per_block.then(|| s.biomes.get((((y & 15) << 8) | ((z & 15) << 4) | (x & 15)) as usize))
     }
 
     pub fn surface(&self, x: i32, z: i32) -> i32 {
@@ -711,6 +749,9 @@ impl ChunkView for DiskView {
     fn noise_biome(&self, qx: i32, qy: i32, qz: i32) -> Option<u16> {
         self.at(qx << 2, qz << 2).and_then(|c| c.biome(qx, qy, qz))
     }
+    fn block_biome(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+        self.at(x, z).and_then(|c| c.block_biome(x, y, z))
+    }
     fn swamp_grass(&self, biome: u16, x: i32, z: i32) -> u32 {
         (self.env.swamp_grass)(biome, x, z)
     }
@@ -853,6 +894,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_palette_entry_without_properties_is_the_default_state_not_the_first() {
+        // A slab's first state is waterlogged (drawn as water); a saved entry with no `Properties` means the default one.
+        let mut dflt = raw("minecraft:quartz_slab", &[("type", "bottom"), ("waterlogged", "false")]);
+        dflt.default = true;
+        let states = [
+            raw("minecraft:quartz_slab", &[("type", "top"), ("waterlogged", "true")]),
+            dflt,
+            raw("minecraft:stone", &[]),
+        ];
+        let ids = Ids::new(&states, &["minecraft:plains".into()]);
+        assert_eq!(ids.state_text("minecraft:quartz_slab"), 1);
+        assert_eq!(ids.state_text("minecraft:quartz_slab[type=top,waterlogged=true]"), 0);
+    }
+
     fn ids() -> Ids {
         let states = [
             raw("minecraft:air", &[]),
@@ -903,6 +959,38 @@ mod tests {
 
 
     #[test]
+    fn biomes_stored_per_block_are_read_per_block_and_quart_cells_still_work() {
+        use crate::horizon_squaremap::nbt::write::compound;
+        use crate::horizon_squaremap::nbt::Tag::{self, LongArray, String as S};
+        fn set_biomes(tag: &mut Tag, b: Tag) {
+            if let Tag::Compound(root) = tag {
+                if let Some(Tag::List(sections)) = root.get_mut("sections") {
+                    if let Tag::Compound(m) = &mut sections[0] {
+                        m.insert("biomes".into(), b);
+                    }
+                }
+            }
+        }
+        let palette: &[(&str, &[(&str, &str)])] = &[("minecraft:stone", &[])];
+        let bytes = chunk(0, 0, 0, palette, |_, _, _| 0, "minecraft:plains", None);
+        let mut tag = nbt::read(&bytes).unwrap();
+        // 26.4's per-block form: 4096 entries, biome 1 for x >= 8, else biome 0 (1 bit each).
+        let values: Vec<u64> = (0..4096u64).map(|i| u64::from((i & 15) >= 8)).collect();
+        let b = compound(vec![("palette", Tag::List(vec![S("minecraft:plains".into()), S("minecraft:desert".into())])), ("data", LongArray(pack(&values, 1)))]);
+        set_biomes(&mut tag, b);
+        let c = DiskChunk::decode(&tag, &ids(), OVERWORLD, 0, 0).unwrap().unwrap();
+        assert_eq!((c.block_biome(7, 3, 3), c.block_biome(8, 3, 3)), (Some(0), Some(1)));
+        assert_eq!((c.biome(1, 0, 0), c.biome(2, 0, 0)), (Some(0), Some(1)), "a cell reads its middle block");
+        // The 64-cell form (26.3 and `noise_biomes`) has no per-block answer.
+        let quarts: Vec<u64> = (0..64u64).map(|i| u64::from(i % 4 == 3)).collect();
+        let b = compound(vec![("palette", Tag::List(vec![S("minecraft:plains".into()), S("minecraft:desert".into())])), ("data", LongArray(pack(&quarts, 1)))]);
+        set_biomes(&mut tag, b);
+        let c = DiskChunk::decode(&tag, &ids(), OVERWORLD, 0, 0).unwrap().unwrap();
+        assert_eq!((c.block_biome(8, 3, 3), c.biome(0, 0, 0), c.biome(3, 0, 0)), (None, Some(0), Some(1)));
+        assert!(!biomes_per_block(1, 0) && !biomes_per_block(2, 1) && biomes_per_block(2, 64));
+    }
+
+    #[test]
     fn decodes_palette_properties_biomes_and_computed_heights() {
         let palette: &[(&str, &[(&str, &str)])] =
             &[("minecraft:air", &[]), ("minecraft:stone", &[]), ("minecraft:oak_log", &[("axis", "y")])];
@@ -938,6 +1026,17 @@ mod tests {
             m.insert("Status".into(), Tag::String("minecraft:features".into()));
         }
         assert!(DiskChunk::decode(&tag, &ids(), OVERWORLD, 0, 0).unwrap().is_none());
+        // As 26.4 leaves a finished 26.3 chunk nobody has loaded yet.
+        if let Tag::Compound(m) = &mut tag {
+            m.remove("Status");
+            m.insert("status".into(), Tag::String("minecraft:noise_biomes".into()));
+        }
+        assert!(DiskChunk::decode(&tag, &ids(), OVERWORLD, 0, 0).unwrap().is_none());
+        if let Tag::Compound(m) = &mut tag {
+            let target = crate::horizon_squaremap::nbt::write::compound(vec![("target_status", Tag::String("minecraft:full".into()))]);
+            m.insert("retrogen".into(), target);
+        }
+        assert!(DiskChunk::decode(&tag, &ids(), OVERWORLD, 0, 0).unwrap().is_some());
     }
 
     #[test]
