@@ -215,10 +215,8 @@ fn render_tables(host: &dyn ServerHost) -> Option<(Vec<sm::RawState>, Vec<sm::Ra
     for name in sm::vanilla::block_names(&dir) {
         let Some(&key) = keys.get(&name).or_else(|| keys.get(&format!("minecraft:{name}"))) else { continue };
         let Some(range) = meta.states_of(key) else { continue };
-        let default_map_color = host
-            .block_state_default(key)
-            .and_then(|s| meta.map_color(s))
-            .unwrap_or(0);
+        let default_state = host.block_state_default(key);
+        let default_map_color = default_state.and_then(|s| meta.map_color(s)).unwrap_or(0);
         for state in range.iter() {
             let Some(text) = host.block_state_string(state) else { continue };
             let (block, properties) = sm::vanilla::parse_state(&text);
@@ -245,6 +243,7 @@ fn render_tables(host: &dyn ServerHost) -> Option<(Vec<sm::RawState>, Vec<sm::Ra
                 default_map_color,
                 map_rgb: None,
                 fluid,
+                default: default_state == Some(state),
             });
         }
     }

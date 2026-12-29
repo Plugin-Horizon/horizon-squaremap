@@ -259,7 +259,7 @@ fn lz4_block(src: &[u8], original: usize, out: &mut Vec<u8>) -> Result<(), Strin
 /// the tables the game handed over.
 pub struct Ids {
     states: HashMap<String, u32>,
-    /// The first state of each block, for a saved state whose properties don't match.
+    /// The default state of each block (else its first), for a saved state whose properties are missing or don't match.
     blocks: HashMap<String, u32>,
     air: Vec<bool>,
     biomes: HashMap<String, u16>,
@@ -282,7 +282,13 @@ impl Ids {
         for (id, s) in states.iter().enumerate() {
             let mut props = s.properties.clone();
             by_key.entry(state_key(&s.name, &mut props)).or_insert(id as u32);
-            blocks.entry(s.name.clone()).or_insert(id as u32);
+            // A saved entry without `Properties` is the block's default state, not its first state (a slab's first
+            // state is waterlogged: drawn as water).
+            if s.default {
+                blocks.insert(s.name.clone(), id as u32);
+            } else {
+                blocks.entry(s.name.clone()).or_insert(id as u32);
+            }
             air.push(matches!(s.name.as_str(), "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"));
         }
         let biomes = biomes.iter().enumerate().map(|(i, n)| (n.clone(), i as u16)).collect();
@@ -886,6 +892,21 @@ mod tests {
             properties: props.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_palette_entry_without_properties_is_the_default_state_not_the_first() {
+        // A slab's first state is waterlogged (drawn as water); a saved entry with no `Properties` means the default one.
+        let mut dflt = raw("minecraft:quartz_slab", &[("type", "bottom"), ("waterlogged", "false")]);
+        dflt.default = true;
+        let states = [
+            raw("minecraft:quartz_slab", &[("type", "top"), ("waterlogged", "true")]),
+            dflt,
+            raw("minecraft:stone", &[]),
+        ];
+        let ids = Ids::new(&states, &["minecraft:plains".into()]);
+        assert_eq!(ids.state_text("minecraft:quartz_slab"), 1);
+        assert_eq!(ids.state_text("minecraft:quartz_slab[type=top,waterlogged=true]"), 0);
     }
 
     fn ids() -> Ids {
