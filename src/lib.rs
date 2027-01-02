@@ -446,6 +446,61 @@ struct ChunkCache {
 /// Server-thread time squaremap may spend drawing loaded chunks in one level tick.
 const TICK_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
 
+/// The same while the server's ticks take `tick_ms` on average: less on a busy server, where the map may come later. One
+/// due chunk is drawn in every tick, whatever it takes.
+fn tick_budget(tick_ms: f64) -> std::time::Duration {
+    if tick_ms > 30.0 {
+        TICK_BUDGET / 8
+    } else if tick_ms > 15.0 {
+        TICK_BUDGET / 4
+    } else {
+        TICK_BUDGET
+    }
+}
+
+/// How long a decoded chunk is used again as the neighbour of a drawn one (its edge blocks shade the drawn chunk's).
+const NEIGHBOUR_LIFE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The most decoded chunks kept between ticks.
+const NEIGHBOURS: usize = 256;
+
+/// The chunks decoded in the last ticks, for the chunks next to them, with the block ids they were decoded by: a chunk was
+/// decoded again for each of its eight neighbours that came due in another tick.
+#[derive(Default)]
+struct Neighbours {
+    ids: Option<Arc<sm::region::Ids>>,
+    chunks: std::collections::HashMap<(usize, i32, i32), (std::time::Instant, Arc<sm::region::DiskChunk>)>,
+}
+
+static NEIGHBOURS_KEPT: std::sync::LazyLock<std::sync::Mutex<Neighbours>> = std::sync::LazyLock::new(Default::default);
+
+/// The kept chunk of level `w`, unless it is old, one of its blocks changed since it was last drawn, or the map was started
+/// again (other `ids`).
+fn kept_neighbour(w: usize, cx: i32, cz: i32, ids: &Arc<sm::region::Ids>) -> Option<Arc<sm::region::DiskChunk>> {
+    let kept = NEIGHBOURS_KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if !kept.ids.as_ref().is_some_and(|old| Arc::ptr_eq(old, ids)) {
+        return None;
+    }
+    let (at, chunk) = kept.chunks.get(&(w, cx, cz))?;
+    (at.elapsed() < NEIGHBOUR_LIFE && sm::changed_second(w, cx, cz) == 0).then(|| chunk.clone())
+}
+
+/// Keeps a chunk just decoded for the ticks after this one.
+fn keep_neighbour(w: usize, cx: i32, cz: i32, ids: &Arc<sm::region::Ids>, chunk: &Arc<sm::region::DiskChunk>) {
+    let mut kept = NEIGHBOURS_KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if !kept.ids.as_ref().is_some_and(|old| Arc::ptr_eq(old, ids)) {
+        kept.ids = Some(ids.clone());
+        kept.chunks.clear();
+    }
+    if kept.chunks.len() >= NEIGHBOURS {
+        kept.chunks.retain(|_, (at, _)| at.elapsed() < NEIGHBOUR_LIFE);
+        if kept.chunks.len() >= NEIGHBOURS {
+            kept.chunks.clear();
+        }
+    }
+    kept.chunks.insert((w, cx, cz), (std::time::Instant::now(), chunk.clone()));
+}
+
 /// A loaded chunk as the scanner reads it: its sections and `WORLD_SURFACE` heights, decoded once per tick.
 fn decode_loaded(
     host: &dyn ServerHost,
@@ -487,10 +542,22 @@ fn draw_due_chunk(host: &mut dyn ServerHost, level: LevelRef, w: usize, cx: i32,
         if let Some((ids, env)) = sm::snapshot_tables() {
             let shape = sm::level_shape_of(w);
             let centre = decode_loaded(&*host, level, cx, cz, &ids, shape, cache);
-            if centre.is_some() {
+            if let Some(chunk) = &centre {
+                keep_neighbour(w, cx, cz, &ids, chunk);
                 let chunks = std::array::from_fn(|i| {
                     let (dx, dz) = (i as i32 % 3 - 1, i as i32 / 3 - 1);
-                    if (dx, dz) == (0, 0) { centre.clone() } else { decode_loaded(&*host, level, cx + dx, cz + dz, &ids, shape, cache) }
+                    if (dx, dz) == (0, 0) {
+                        return centre.clone();
+                    }
+                    let (x, z) = (cx + dx, cz + dz);
+                    if let Some(kept) = kept_neighbour(w, x, z, &ids) {
+                        return Some(kept);
+                    }
+                    let chunk = decode_loaded(&*host, level, x, z, &ids, shape, cache);
+                    if let Some(chunk) = &chunk {
+                        keep_neighbour(w, x, z, &ids, chunk);
+                    }
+                    chunk
                 });
                 sm::drawn(w, cx, cz);
                 sm::submit(w, Box::new(sm::region::DiskView::new(cx, cz, chunks, shape, env)));
@@ -615,9 +682,15 @@ impl Hooks for Mod {
         // of new chunks (a player flying at view distance 32) from stalling the tick for seconds; the rest waits.
         let started = std::time::Instant::now();
         let mut cache = ChunkCache::default();
-        let due = sm::due_chunks(w);
+        let budget = tick_budget(host.tick_stats().1);
+        // On a busy server no more are taken than a tick may get to: the rest would be put back every tick.
+        let most = if budget < TICK_BUDGET { 16 } else { sm::MAX_IN_FLIGHT };
+        let due = sm::due_chunks(w, most);
+        if due.is_empty() {
+            return;
+        }
         for (i, &(cx, cz)) in due.iter().enumerate() {
-            if started.elapsed() >= TICK_BUDGET {
+            if i > 0 && started.elapsed() >= budget {
                 sm::requeue(w, &due[i..]);
                 break;
             }

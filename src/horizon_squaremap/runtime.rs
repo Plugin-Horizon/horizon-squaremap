@@ -446,8 +446,8 @@ pub fn block_changed(world: usize, x: i32, z: i32) {
 
 /// The chunks of level `world` to snapshot now: every `interval-seconds` up to
 /// `max-chunks-per-interval` dirty chunks join the batch, which is handed out as
-/// the render thread keeps up. Loaded chunks a render job handed over come first.
-pub fn due_chunks(world: usize) -> Vec<(i32, i32)> {
+/// the render thread keeps up, `most` at once. Loaded chunks a render job handed over come first.
+pub fn due_chunks(world: usize, most: usize) -> Vec<(i32, i32)> {
     let handed: Vec<(i32, i32)> = {
         let mut h = HANDOFF.lock().unwrap();
         let (mine, rest): (Vec<_>, Vec<_>) = h.drain(..).partition(|(w, _, _)| *w == world);
@@ -473,7 +473,8 @@ pub fn due_chunks(world: usize) -> Vec<(i32, i32)> {
         }
         let bg = &w.config.map.render.background;
         let now = Instant::now();
-        if bg.enabled && now >= w.next_batch {
+        // While a whole batch still waits, what changes stays in `dirty`, where a chunk stands once.
+        if bg.enabled && now >= w.next_batch && w.ready.len() < bg.max_chunks_per_interval.max(1) {
             w.next_batch = now + Duration::from_secs(bg.interval_seconds.max(1));
             let take: Vec<_> = w.dirty.iter().copied().take(bg.max_chunks_per_interval).collect();
             for c in take {
@@ -483,7 +484,7 @@ pub fn due_chunks(world: usize) -> Vec<(i32, i32)> {
                 }
             }
         }
-        let n = free.min(w.ready.len());
+        let n = free.min(w.ready.len()).min(most);
         w.ready.drain(..n).collect()
     })
     .unwrap_or_default()
