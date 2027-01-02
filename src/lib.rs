@@ -447,7 +447,7 @@ struct ChunkCache {
 const TICK_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
 
 /// The same while the server's ticks take `tick_ms` on average: less on a busy server, where the map may come later. One
-/// due chunk is drawn in every tick, whatever it takes.
+/// due chunk is drawn in every tick that draws, whatever it takes.
 fn tick_budget(tick_ms: f64) -> std::time::Duration {
     if tick_ms > 30.0 {
         TICK_BUDGET / 8
@@ -683,6 +683,12 @@ impl Hooks for Mod {
         let started = std::time::Instant::now();
         let mut cache = ChunkCache::default();
         let budget = tick_budget(host.tick_stats().1);
+        // On a very busy one even one chunk is much: each level draws in every fourth tick.
+        static TURNS: [std::sync::atomic::AtomicU32; 16] = [const { std::sync::atomic::AtomicU32::new(0) }; 16];
+        let turn = TURNS[w % TURNS.len()].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if budget <= TICK_BUDGET / 8 && turn % 4 != 0 {
+            return;
+        }
         // On a busy server no more are taken than a tick may get to: the rest would be put back every tick.
         let most = if budget < TICK_BUDGET { 16 } else { sm::MAX_IN_FLIGHT };
         let due = sm::due_chunks(w, most);
