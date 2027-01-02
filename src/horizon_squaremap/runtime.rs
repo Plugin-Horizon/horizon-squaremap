@@ -1096,6 +1096,7 @@ fn render_loop(rx: mpsc::Receiver<Work>, in_flight: Arc<AtomicUsize>) {
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => Some(Work::Stop),
         };
+        let quiet = job.is_none();
         match job {
             Some(Work::Chunk { world, view, tables, config, region_dir, tiles, ids }) => {
                 let (cx, cz) = view.chunk();
@@ -1163,7 +1164,9 @@ fn render_loop(rx: mpsc::Receiver<Work>, in_flight: Arc<AtomicUsize>) {
             }
             None => {}
         }
-        let idle = in_flight.load(Ordering::Relaxed) == 0;
+        // Each save reads and writes a tile of every zoom level: not after every few chunks a tick hands over, but when none
+        // came for a second, or every FLUSH_EVERY while they keep coming.
+        let idle = quiet && in_flight.load(Ordering::Relaxed) == 0;
         if !regions.is_empty() && (idle || last_flush.elapsed() >= FLUSH_EVERY) {
             flush(&mut regions);
             last_flush = Instant::now();
